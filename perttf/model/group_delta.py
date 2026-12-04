@@ -20,6 +20,10 @@ state_query=True (RIN): each output gene's query also gets a projection of that 
 in this cell (q_g = W(sigmoid(gene2query(emb_g) + P h_g))), so the change profile is no longer confined
 to the span of fixed gene queries. P starts at zero; the knockout still enters only through v, so WT
 keeps an exactly zero response.
+
+gene_mlp=True (RIN): a direct per-gene term added to the change, from each gene's encoder state and
+the knockout: gate(e) * MLP(h_g + K e). The MLP output layer starts at zero; gate is linear in e
+without bias, so WT keeps an exactly zero response.
 """
 import copy
 
@@ -56,7 +60,7 @@ def states_for_genes(tokens, token_gene_ids, token_padding, gene_ids):
 
 class GroupDeltaDecoder(nn.Module):
     def __init__(self, model, rank: int, context: str = 'cls', latents: int = 16, heads: int = 4,
-                 query_stats: bool = False, state_query: bool = False):
+                 query_stats: bool = False, state_query: bool = False, gene_mlp: bool = False):
         super().__init__()
         if context not in CONTEXTS:
             raise ValueError(f'delta context must be one of {CONTEXTS}')
@@ -65,6 +69,7 @@ class GroupDeltaDecoder(nn.Module):
         self.context = context
         self.query_stats = query_stats
         self.state_query = state_query
+        self.gene_mlp_enabled = gene_mlp
         self.shared = nn.Linear(pert_dim, d_model, bias=False)
         self.cell_projection = nn.Linear(d_model, rank)
         self.pert_projection = nn.Linear(pert_dim, rank, bias=False)
@@ -96,6 +101,12 @@ class GroupDeltaDecoder(nn.Module):
             self.state_query_projection = nn.Linear(d_model, self.gene2query.out_features)
             nn.init.zeros_(self.state_query_projection.weight)
             nn.init.zeros_(self.state_query_projection.bias)
+        if gene_mlp:
+            self.gene_mlp_ko = nn.Linear(pert_dim, d_model, bias=False)
+            self.gene_mlp = nn.Sequential(nn.Linear(d_model, d_model), nn.GELU(), nn.Linear(d_model, 1))
+            self.gene_mlp_gate = nn.Linear(pert_dim, 1, bias=False)
+            nn.init.zeros_(self.gene_mlp[-1].weight)
+            nn.init.zeros_(self.gene_mlp[-1].bias)
 
     def forward(self, z: Tensor, e: Tensor, genes: Tensor, source: Tensor,
                 tokens: Tensor = None, token_padding: Tensor = None,
@@ -155,6 +166,10 @@ class GroupDeltaDecoder(nn.Module):
             u = self.latent_value(latent) * self.latent_gate(e).unsqueeze(1)             # (B, K, d)
             latent_expression = (attention * torch.bmm(query, u.transpose(1, 2))).sum(-1).float()
             adjustment_expression = adjustment_expression + latent_expression
+        if self.gene_mlp_enabled:
+            states = states_for_genes(tokens, token_gene_ids, token_padding, gene_ids)
+            direct = self.gene_mlp(states + self.gene_mlp_ko(e).unsqueeze(1)).squeeze(-1) * self.gene_mlp_gate(e)
+            adjustment_expression = adjustment_expression + direct.float()
         raw = source.float() + shared_expression + adjustment_expression
         return dict(delta_prediction=raw.clamp_min(0), shared_expression=shared_expression,
                     adjustment_expression=adjustment_expression, negative_fraction=(raw < 0).float().mean())
