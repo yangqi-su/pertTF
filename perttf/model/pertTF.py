@@ -201,6 +201,7 @@ class PerturbationTFModel(BaseModel):
         pert_embeddings_next: Optional[Tensor] = None,
         source_values: Optional[Tensor] = None,
         delta_gene_ids: Optional[Tensor] = None,
+        context_ids: Optional[Tensor] = None,
     ) -> Mapping[str, Tensor]:
         """
         Args:
@@ -328,7 +329,11 @@ class PerturbationTFModel(BaseModel):
         if self.next_decoder == 'group_delta' and (pert_labels_next is not None or pert_embeddings_next is not None):
             if source_values is None or delta_gene_ids is None:
                 raise ValueError('group_delta requires unmasked source_values and ordered delta_gene_ids (without CLS)')
-            output.update(self.delta_decoder(cell_emb, pert_emb_next, self.encoder(delta_gene_ids), source_values))
+            # gene-token outputs after the CLS position, for heads that read more than the CLS vector
+            output.update(self.delta_decoder(cell_emb, pert_emb_next, self.encoder(delta_gene_ids), source_values,
+                                             tokens=transformer_output[:, 1:],
+                                             token_padding=src_key_padding_mask[:, 1:],
+                                             gene_ids=delta_gene_ids, context_ids=context_ids))
 
         if CLS:
             output["cls_output"] = self.cls_decoder(cell_emb)  # (batch, n_cls)

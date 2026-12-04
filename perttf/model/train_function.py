@@ -54,7 +54,7 @@ from ..utils.pert_metrics import (
     prediction_scale,
     resolve_checkpoint_score,
 )
-from .expr_sampler import DistributionGenerator, sample_source_counts
+from .expr_sampler import DistributionGenerator, sample_log_mean_counts
 
 
 def _cce_labels(contrastive_dict, labels, labels_next):
@@ -570,7 +570,8 @@ def _run_evaluation_batches(
             perturbation_kwargs = {}
             if group_delta:
                 perturbation_kwargs.update(source_values=batch_data['full_expr'][:, 1:].to(device),
-                                           delta_gene_ids=batch_data['full_gene_ids'][:, 1:].to(device))
+                                           delta_gene_ids=batch_data['full_gene_ids'][:, 1:].to(device),
+                                           context_ids=celltype_labels)
             if perturbation_embeddings is not None and perturbation_labels_next is not None:
                 if perturbation_labels_next.dim() == 2:
                     # (batch, k, dim); the model reduces it with pert_labels_next, which masks the -1 pads
@@ -649,7 +650,7 @@ def _run_evaluation_batches(
             if group_delta and (perturbation_validation or predict_expr):
                 delta_expression = _to_numpy(output_dict['delta_prediction'])
                 if expr_prediction_mode == 'sample':
-                    delta_expression = sample_source_counts(_to_numpy(perturbation_kwargs['source_values']),
+                    delta_expression = sample_log_mean_counts(_to_numpy(perturbation_kwargs['source_values']),
                         delta_expression, _to_numpy(batch_data['sf']), count_rng)
 
             if perturbation_validation:

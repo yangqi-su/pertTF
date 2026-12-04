@@ -31,6 +31,33 @@ def sample_source_counts(source_log, prediction_log, sf, rng):
     return np.where(unchanged, source_log, sampled).astype(np.float32)
 
 
+def sample_log_mean_counts(source_log, prediction_log, sf, rng):
+    """Integer counts whose log1p-normalized value has expectation exactly prediction_log.
+
+    The group-delta head is fitted on mean log1p-normalized expression, so a draw must keep that mean.
+    With sf the source cell's inverse size factor (raw counts = expm1(log)/sf), each prediction lies
+    between the normalized values of adjacent counts k and k+1: log1p(k*sf) <= prediction < log1p((k+1)*sf).
+    The draw is k+1 with probability (prediction - log1p(k*sf)) / (log1p((k+1)*sf) - log1p(k*sf)), else k,
+    so E[log1p(count*sf)] = prediction. Genes left at their source value keep their source count.
+    Values stay normalized by the source cell's total, as in sample_source_counts.
+    """
+    source_log = np.asarray(source_log)
+    prediction_log = np.asarray(prediction_log).astype(np.float64)
+    sf = np.asarray(sf, dtype=np.float64).reshape(-1, 1)
+    if not np.isfinite(sf).all() or (sf <= 0).any():
+        raise ValueError('Count sampling requires finite positive source size factors')
+    recovered = np.expm1(source_log.astype(np.float64)) / sf
+    if np.max(np.abs(recovered - np.rint(recovered))) > .05:
+        raise ValueError('Source expression and size factors do not recover integer counts')
+    lower_count = np.floor(np.expm1(prediction_log) / sf)
+    lower = np.log1p(lower_count * sf)
+    upper = np.log1p((lower_count + 1) * sf)
+    upper_probability = np.clip((prediction_log - lower) / (upper - lower), 0, 1)
+    counts = lower_count + (rng.random(prediction_log.shape) < upper_probability)
+    sampled = np.log1p(counts * sf).astype(np.float32)
+    return np.where(prediction_log == source_log, source_log, sampled).astype(np.float32)
+
+
 def _sample_zig(mu, theta, pi, sample=False, to_counts=False, sf=None):
     """Zero-Inflated Gaussian (Log-Space). Theta = Sigma."""
     if not sample:
