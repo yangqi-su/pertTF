@@ -15,6 +15,11 @@ cell's context (mean log1p and fraction nonzero over the context's WT cells; per
 The table is a buffer indexed (context, vocabulary gene): the training script fills it from the WT cells it
 trains on, and prediction overwrites a context's row from that context's source cells. The MLP's output
 layer starts at zero, so a fresh model begins as the head without statistics.
+
+state_query=True (RIN): each output gene's query also gets a projection of that gene's encoder state
+in this cell (q_g = W(sigmoid(gene2query(emb_g) + P h_g))), so the change profile is no longer confined
+to the span of fixed gene queries. P starts at zero; the knockout still enters only through v, so WT
+keeps an exactly zero response.
 """
 import copy
 
@@ -36,9 +41,22 @@ def gene_stats(x):
     return torch.tensor(np.stack([mean, nonzero], 1), dtype=torch.float32)
 
 
+def states_for_genes(tokens, token_gene_ids, token_padding, gene_ids):
+    """Encoder states (B, L, d) of the read genes, rearranged to the output genes (B, G) in output order;
+    zero for output genes the encoder did not read (e.g. outside the panel with the read_panel input)."""
+    unread = gene_ids.max() + 1
+    read_ids = token_gene_ids.masked_fill(token_padding, unread)
+    sorted_ids, order = read_ids.sort(dim=1)
+    position = torch.searchsorted(sorted_ids, gene_ids).clamp_max(sorted_ids.shape[1] - 1)
+    found = sorted_ids.gather(1, position) == gene_ids
+    index = order.gather(1, position)
+    states = tokens.gather(1, index.unsqueeze(-1).expand(-1, -1, tokens.shape[-1]))
+    return states * found.unsqueeze(-1).to(states.dtype)
+
+
 class GroupDeltaDecoder(nn.Module):
     def __init__(self, model, rank: int, context: str = 'cls', latents: int = 16, heads: int = 4,
-                 query_stats: bool = False):
+                 query_stats: bool = False, state_query: bool = False):
         super().__init__()
         if context not in CONTEXTS:
             raise ValueError(f'delta context must be one of {CONTEXTS}')
@@ -46,6 +64,7 @@ class GroupDeltaDecoder(nn.Module):
         d_model = model.d_model
         self.context = context
         self.query_stats = query_stats
+        self.state_query = state_query
         self.shared = nn.Linear(pert_dim, d_model, bias=False)
         self.cell_projection = nn.Linear(d_model, rank)
         self.pert_projection = nn.Linear(pert_dim, rank, bias=False)
@@ -73,14 +92,20 @@ class GroupDeltaDecoder(nn.Module):
                                            nn.Linear(d_model, self.gene2query.out_features))
             nn.init.zeros_(self.stats_mlp[-1].weight)
             nn.init.zeros_(self.stats_mlp[-1].bias)
+        if state_query:
+            self.state_query_projection = nn.Linear(d_model, self.gene2query.out_features)
+            nn.init.zeros_(self.state_query_projection.weight)
+            nn.init.zeros_(self.state_query_projection.bias)
 
     def forward(self, z: Tensor, e: Tensor, genes: Tensor, source: Tensor,
                 tokens: Tensor = None, token_padding: Tensor = None,
-                gene_ids: Tensor = None, context_ids: Tensor = None) -> dict:
+                gene_ids: Tensor = None, context_ids: Tensor = None, token_gene_ids: Tensor = None,
+                latents: Tensor = None) -> dict:
         """z (B, d) CLS; e (B, p) knockout features; genes (1, G, d) embeddings of the output genes, which
         every cell shares; source (B, G) control log1p; tokens (B, L, d) encoder outputs of the read genes
         (no CLS); token_padding (B, L) True at padded positions; gene_ids (B, G) vocabulary ids of the
-        output genes; context_ids (B,) source-cell context indices, read only with query_stats."""
+        output genes; context_ids (B,) source-cell context indices, read only with query_stats;
+        token_gene_ids (B, L) vocabulary ids of the read genes; latents (B, M, d) RIN's final latents."""
         # Every cell decodes the same output genes, so the gene queries are computed once per batch (once per
         # source context with query_stats): query (U, G, d), U = 1 without query_stats; cell b uses row
         # cell_context[b]. A (B, G, d) copy per cell would hold identical rows.
@@ -92,10 +117,17 @@ class GroupDeltaDecoder(nn.Module):
             batch_contexts, cell_context = context_ids.unique(return_inverse=True)
             stats = self.context_stats[batch_contexts][:, gene_ids[0]]                    # (U, G, 2)
             query_input = query_input + self.stats_mlp(stats)
-        query = self.W(torch.sigmoid(query_input))                                 # (U, G, d)
+        if self.state_query:
+            # each cell's gene states shift its own queries, so the queries become per cell: (B, G, d)
+            query_input = query_input[cell_context] + self.state_query_projection(
+                states_for_genes(tokens, token_gene_ids, token_padding, gene_ids))
+            cell_context = torch.arange(len(z), device=z.device)
+        query = self.W(torch.sigmoid(query_input))                    # (U, G, d); (B, G, d) with state_query
 
         def expression(vector):
-            """(B, d) -> (B, G) float32: each cell's vector against its own context's gene queries"""
+            """(B, d) -> (B, G) float32: each cell's vector against its own gene queries"""
+            if self.state_query:
+                return torch.bmm(query, vector.unsqueeze(2)).squeeze(2).float()
             scores = torch.einsum('ugd,bd->ubg', query, vector)                            # (U, B, G)
             return scores[cell_context, torch.arange(len(vector), device=vector.device)].float()
 

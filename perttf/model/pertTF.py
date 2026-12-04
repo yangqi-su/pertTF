@@ -357,7 +357,9 @@ class PerturbationTFModel(BaseModel):
             output.update(self.delta_decoder(cell_emb, pert_emb_next, self.encoder(delta_gene_ids[:1]), source_values,
                                              tokens=transformer_output[:, 1:],
                                              token_padding=src_key_padding_mask[:, 1:],
-                                             gene_ids=delta_gene_ids, context_ids=context_ids))
+                                             gene_ids=delta_gene_ids, context_ids=context_ids,
+                                             token_gene_ids=src[:, 1:],
+                                             latents=getattr(self.transformer_encoder, 'final_latents', None)))
 
         if CLS:
             output["cls_output"] = self.cls_decoder(cell_emb)  # (batch, n_cls)
