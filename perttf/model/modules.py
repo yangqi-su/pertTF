@@ -789,9 +789,14 @@ class GeneEncoder(nn.Module):
         self.enc_norm = nn.LayerNorm(embedding_dim)
 
     def forward(self, x: Tensor) -> Tensor:
-        x = self.embedding(x)  # (batch, seq_len, embsize)
-        x = self.enc_norm(x)
-        return x
+        # LayerNorm acts on each embedding row alone, so normalising the vocabulary table once and looking
+        # tokens up in it gives the same values as normalising every looked-up token (and stores no
+        # (batch, seq_len, embsize) LayerNorm input). The padding row's embedding still gets no gradient.
+        weight = self.embedding.weight
+        if self.embedding.padding_idx is not None:
+            is_padding = torch.arange(len(weight), device=weight.device) == self.embedding.padding_idx
+            weight = torch.where(is_padding[:, None], weight.detach(), weight)
+        return F.embedding(x, self.enc_norm(weight))  # (batch, seq_len, embsize)
 
 
 class ContinuousValueEncoder(nn.Module):

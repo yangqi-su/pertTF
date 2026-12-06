@@ -25,6 +25,15 @@ from .modules import (
     )
 
 
+def _true_positions(mask: Tensor):
+    """(B, L) bool -> index (B, M) of each row's True positions in order, padded to the largest count M
+    with position 0, and valid (B, M), False at the padding."""
+    counts = mask.sum(1)
+    index = torch.argsort((~mask).to(torch.uint8), dim=1, stable=True)[:, :int(counts.max())]
+    valid = torch.arange(index.shape[1], device=mask.device) < counts[:, None]
+    return index.masked_fill(~valid, 0), valid
+
+
 class PerturbationTFModel(BaseModel):
     def __init__(self,
                  n_pert: int,
@@ -127,6 +136,16 @@ class PerturbationTFModel(BaseModel):
         else:
             self.ps_decoder2 = None
 
+    def _decode_at(self, positions, decoder, x: Tensor) -> dict:
+        """decoder(x) for x (B, L, d), evaluated only at positions (from _true_positions; all positions if
+        None); each (B, M) tensor output is put back at its positions in a (B, L) tensor of zeros."""
+        if positions is None:
+            return decoder(x)
+        index, valid = positions
+        out = decoder(x.gather(1, index.unsqueeze(-1).expand(-1, -1, x.shape[-1])))
+        return {key: value.new_zeros(x.shape[:2]).scatter_add(1, index, value.masked_fill(~valid, 0))
+                if torch.is_tensor(value) else value for key, value in out.items()}
+
     # rewrite encode function
     def _encode(
         self,
@@ -202,6 +221,7 @@ class PerturbationTFModel(BaseModel):
         source_values: Optional[Tensor] = None,
         delta_gene_ids: Optional[Tensor] = None,
         context_ids: Optional[Tensor] = None,
+        decode_mask: Optional[Tensor] = None,
     ) -> Mapping[str, Tensor]:
         """
         Args:
@@ -224,6 +244,9 @@ class PerturbationTFModel(BaseModel):
                 (PERTPRED) output. 
             PSPRED (:obj:`bool`): if True, return the PS score prediction 
                 (PERTPRED) output. 
+            decode_mask (:obj:`Tensor`): optional, shape [batch_size, seq_len], bool. When given (training),
+                the token decoders (mlm_output, mvc_output) run only at these positions and are 0 elsewhere;
+                the reconstruction losses read only the masked positions, so they are unchanged.
 
         Returns:
             dict of output Tensors.
@@ -274,7 +297,8 @@ class PerturbationTFModel(BaseModel):
         output = {}
         output["transformer_output"] = transformer_output
         output["contrastive_dict"] = {}
-        mlm_output = self.decoder(
+        positions = None if decode_mask is None else _true_positions(decode_mask)
+        mlm_output = self._decode_at(positions, self.decoder,
             transformer_output
             if not self.use_batch_labels
             else torch.cat(
@@ -330,7 +354,7 @@ class PerturbationTFModel(BaseModel):
             if source_values is None or delta_gene_ids is None:
                 raise ValueError('group_delta requires unmasked source_values and ordered delta_gene_ids (without CLS)')
             # gene-token outputs after the CLS position, for heads that read more than the CLS vector
-            output.update(self.delta_decoder(cell_emb, pert_emb_next, self.encoder(delta_gene_ids), source_values,
+            output.update(self.delta_decoder(cell_emb, pert_emb_next, self.encoder(delta_gene_ids[:1]), source_values,
                                              tokens=transformer_output[:, 1:],
                                              token_padding=src_key_padding_mask[:, 1:],
                                              gene_ids=delta_gene_ids, context_ids=context_ids))
@@ -341,15 +365,17 @@ class PerturbationTFModel(BaseModel):
 
         cur_gene_token_embs = self.encoder(mvc_src) if mvc_src is not None else self.cur_gene_token_embs
         if MVC and hasattr(self, 'mvc_decoder'):
-            mvc_output = self.mvc_decoder(
+            mvc_output = self._decode_at(positions, lambda genes: self.mvc_decoder(
                 cell_emb
                 if not self.use_batch_labels
                 else torch.cat([cell_emb, batch_emb], dim=1),
                 # else cell_emb + batch_emb,
-                cur_gene_token_embs,
+                genes,
                 target_size_factor = sf if self.distribution is not None else None
-            )
-            mvc_output_next = self.mvc_decoder(
+            ), cur_gene_token_embs)
+            # with group_delta the next-cell expression is the delta head's output (below), so the MVC
+            # decoder is not run on the next cell
+            mvc_output_next = None if 'delta_prediction' in output else self.mvc_decoder(
                 cell_emb_next
                 if not self.use_batch_labels
                 else torch.cat([cell_emb_next, batch_emb], dim=1),

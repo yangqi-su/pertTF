@@ -8,6 +8,10 @@ M learned latents and the cell's gene tokens update each other in blocks:
 and a final read of the updated genes. Genes never attend to each other directly, so all ~26k genes of
 the full panel fit in every step.
 
+The attribute recompute (a training setting, not saved with the model; train.py sets it) selects which
+blocks' gene-sized activations are recomputed in the backward pass instead of stored: 'reads_writes'
+(all; the default), 'writes' (read activations stored) or 'none'.
+
 Drop-in for pertTF's transformer_encoder: takes the (B, 1 + G, d) token embeddings with the CLS token
 first and returns (B, 1 + G, d). The CLS embedding (which carries what pertTF adds to every token) is
 added to every latent; output position 0 is the normalised mean of the final latents (the cell vector
@@ -66,8 +70,7 @@ class CrossBlock(nn.Module):
         B, Lq, D = h.shape
         q = self.query(h).view(B, Lq, self.heads, D // self.heads)
         k, v = self.key_value(c).view(B, c.shape[1], 2, self.heads, D // self.heads).unbind(2)
-        # mask only when there is padding, so unpadded calls can use the flash kernels
-        mask = None if key_padding is None or not key_padding.any() else ~key_padding[:, None, None, :]
+        mask = None if key_padding is None else ~key_padding[:, None, None, :]
         attended = attend(q, k, v, mask, self.dropout if self.training else 0.0)
         x = x + self.out(attended.reshape(B, Lq, D))
         return x + self.mlp(self.norm_mlp(x))
@@ -77,6 +80,7 @@ class RINEncoder(nn.Module):
     def __init__(self, d_model: int, nhead: int, n_latents: int = 256, n_blocks: int = 3,
                  latent_layers: int = 2, dropout: float = 0.0):
         super().__init__()
+        self.recompute = 'reads_writes'
         self.latents = nn.Parameter(torch.randn(n_latents, d_model) * 0.02)
         self.reads = nn.ModuleList(CrossBlock(d_model, nhead, dropout=dropout) for _ in range(n_blocks + 1))
         self.computes = nn.ModuleList(
@@ -88,20 +92,26 @@ class RINEncoder(nn.Module):
         self.norm_genes = nn.LayerNorm(d_model)
 
     def forward(self, src: Tensor, src_key_padding_mask: Tensor = None) -> Tensor:
+        # pass a mask only when some cell is padded, so unpadded batches use the flash kernels; decided once
+        # here, outside encode (the part train.py compiles), so the compiled graph has no data-dependent branch
+        if src_key_padding_mask is None or not src_key_padding_mask[:, 1:].any():
+            return self.encode(src, None)
+        return self.encode(src, src_key_padding_mask[:, 1:])
+
+    def encode(self, src: Tensor, padding: Tensor = None) -> Tensor:
         cls, genes = src[:, :1], src[:, 1:]
-        padding = None if src_key_padding_mask is None else src_key_padding_mask[:, 1:]
         z = self.latents.unsqueeze(0) + cls                                        # (B, M, d)
         for block, (read, write) in enumerate(zip(self.reads, self.writes)):
-            z = self.run(read, z, genes, padding)
+            z = self.run(read, self.recompute == 'reads_writes', z, genes, padding)
             for layer in self.computes[block]:
                 z = layer(z)
-            genes = genes + self.write_gate[block] * (self.run(write, genes, z) - genes)
-        z = self.run(self.reads[-1], z, genes, padding)
+            genes = genes + self.write_gate[block] * (self.run(write, self.recompute != 'none', genes, z) - genes)
+        z = self.run(self.reads[-1], self.recompute == 'reads_writes', z, genes, padding)
         return torch.cat([self.norm_cell(z.mean(1, keepdim=True)), self.norm_genes(genes)], dim=1)
 
-    def run(self, block, *args):
-        # In training, the gene-sized activations of reads and writes are recomputed in the backward pass
-        # instead of stored: stored, they peaked at 140 GB for 128 cells x 26k genes (H200 smoke run).
-        if self.training and torch.is_grad_enabled():
+    def run(self, block, recompute, *args):
+        # In training, gene-sized activations of the selected blocks are recomputed in the backward pass
+        # instead of stored: all stored, they peaked at 140 GB for 128 cells x 26k genes (H200 smoke run).
+        if recompute and self.training and torch.is_grad_enabled():
             return checkpoint(block, *args, use_reentrant=False)
         return block(*args)

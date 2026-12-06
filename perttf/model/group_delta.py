@@ -77,19 +77,28 @@ class GroupDeltaDecoder(nn.Module):
     def forward(self, z: Tensor, e: Tensor, genes: Tensor, source: Tensor,
                 tokens: Tensor = None, token_padding: Tensor = None,
                 gene_ids: Tensor = None, context_ids: Tensor = None) -> dict:
-        """z (B, d) CLS; e (B, p) knockout features; genes (B, G, d) output-gene embeddings;
-        source (B, G) control log1p; tokens (B, L, d) encoder outputs of the read genes (no CLS);
-        token_padding (B, L) True at padded positions; gene_ids (B, G) vocabulary ids of the output
-        genes and context_ids (B,) source-cell context indices, read only with query_stats."""
-        query_input = self.gene2query(genes)
+        """z (B, d) CLS; e (B, p) knockout features; genes (1, G, d) embeddings of the output genes, which
+        every cell shares; source (B, G) control log1p; tokens (B, L, d) encoder outputs of the read genes
+        (no CLS); token_padding (B, L) True at padded positions; gene_ids (B, G) vocabulary ids of the
+        output genes; context_ids (B,) source-cell context indices, read only with query_stats."""
+        # Every cell decodes the same output genes, so the gene queries are computed once per batch (once per
+        # source context with query_stats): query (U, G, d), U = 1 without query_stats; cell b uses row
+        # cell_context[b]. A (B, G, d) copy per cell would hold identical rows.
+        if not (gene_ids == gene_ids[:1]).all():
+            raise ValueError('the group-delta head expects the same output genes in every cell')
+        query_input = self.gene2query(genes)                                      # (1, G, d)
+        cell_context = torch.zeros(len(z), dtype=torch.long, device=z.device)
         if self.query_stats:
-            # the MLP runs once per context in the batch; every cell decodes the same gene list
-            if not (gene_ids == gene_ids[:1]).all():
-                raise ValueError('query_stats expects the same output genes in every cell')
             batch_contexts, cell_context = context_ids.unique(return_inverse=True)
             stats = self.context_stats[batch_contexts][:, gene_ids[0]]                    # (U, G, 2)
-            query_input = query_input + self.stats_mlp(stats)[cell_context]
-        query = self.W(torch.sigmoid(query_input))                                 # (B, G, d)
+            query_input = query_input + self.stats_mlp(stats)
+        query = self.W(torch.sigmoid(query_input))                                 # (U, G, d)
+
+        def expression(vector):
+            """(B, d) -> (B, G) float32: each cell's vector against its own context's gene queries"""
+            scores = torch.einsum('ugd,bd->ubg', query, vector)                            # (U, B, G)
+            return scores[cell_context, torch.arange(len(vector), device=vector.device)].float()
+
         if self.context != 'cls':
             # Padded encoder outputs are not guaranteed finite; attention weights of 0 would not remove NaN.
             tokens = tokens.masked_fill(token_padding.unsqueeze(-1), 0)
@@ -100,9 +109,10 @@ class GroupDeltaDecoder(nn.Module):
             cell = cell + self.pooled_projection(pooled.squeeze(1))
         shared = self.shared(e)
         adjustment = self.adjustment(torch.tanh(cell) * self.pert_projection(e))
-        shared_expression = torch.bmm(query, shared.unsqueeze(2)).squeeze(2).float()
-        adjustment_expression = torch.bmm(query, adjustment.unsqueeze(2)).squeeze(2).float()
+        shared_expression = expression(shared)
+        adjustment_expression = expression(adjustment)
         if self.context == 'latents':
+            query = query[cell_context]                                                # (B, G, d)
             latent_queries = self.latent_queries.unsqueeze(0) + self.latent_ko(e).unsqueeze(1)   # (B, K, d)
             latent, _ = self.latent_pool(latent_queries, tokens, tokens,
                                          key_padding_mask=token_padding, need_weights=False)

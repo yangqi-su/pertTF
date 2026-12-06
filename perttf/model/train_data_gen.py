@@ -144,8 +144,12 @@ def produce_training_datasets(adata_input, config,
         group_ids = groups['row_groups'][t_data.indices].numpy()
         sampler = ContextKOBatchSampler(group_ids, len(t_loader), config.get('groups_per_batch', 8),
                                        config.get('cells_per_group', 16), config.seed)
+        # Batches are built in config.num_workers worker processes (0: in the training loop itself). The
+        # sampler runs in the main process, so its per-epoch state (sampler.epoch) still applies; workers
+        # persist across epochs and draw pairing and masking from their own seeded random streams.
+        workers = config.get('num_workers', 0)
         t_loader = DataLoader(t_data, batch_sampler=sampler, collate_fn=t_loader.collate_fn,
-                             num_workers=0, pin_memory=True)
+                             num_workers=workers, persistent_workers=workers > 0, pin_memory=True)
         t_loader.group_delta_targets = groups
     perturbation_validation = effective_next_cell_pred == "pert"
     valid_control_indices = np.array([], dtype=np.int64)
