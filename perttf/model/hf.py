@@ -89,6 +89,9 @@ class HFPerturbationTFModel(PerturbationTFModel, PyTorchModelHubMixin):
         rin_latents: int = 256,
         rin_blocks: int = 3,
         rin_latent_layers: int = 2,
+        rin_latent_cls: bool = True,
+        rin_pool: str = 'mean',
+        rin_latent_init_std: float = 0.02,
         **kwargs
     ):
         # 1. Handle Training Config & Extras
@@ -211,7 +214,8 @@ class HFPerturbationTFModel(PerturbationTFModel, PyTorchModelHubMixin):
             # all gene tokens of a cell read through latents instead of dense self-attention (perttf/model/rin.py)
             from .rin import RINEncoder
             self.transformer_encoder = RINEncoder(self.d_model, self._hub_mixin_config['nhead'], rin_latents,
-                                                  rin_blocks, rin_latent_layers, dropout)
+                                                  rin_blocks, rin_latent_layers, dropout, rin_latent_cls, rin_pool,
+                                                  rin_latent_init_std)
         elif encoder_arch != 'transformer':
             raise ValueError("encoder_arch must be 'transformer' or 'rin'")
 

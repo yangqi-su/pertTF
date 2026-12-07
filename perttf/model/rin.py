@@ -8,6 +8,16 @@ M learned latents and the cell's gene tokens update each other in blocks:
 and a final read of the updated genes. Genes never attend to each other directly, so all ~26k genes of
 the full panel fit in every step.
 
+Latent options (defaults are the original encoder; existing checkpoints load unchanged):
+  latent_cls      True: the CLS embedding is added to every latent. In pertTF the CLS token's embedding is the
+                  same for every cell (token <cls>, value -3), so this adds one shared vector to all latents.
+                  False: latents start as their own learned vectors only.
+  pool            'mean': output position 0 is LayerNorm(mean of the final latents). 'attention': a learned
+                  query attends over the final latents (one cross-attention block), so latents can differ in
+                  how much they contribute to the cell vector and receive different gradients.
+  latent_init_std standard deviation of the learned initial latents (0.02 originally; ~1.5 gives the norm of a
+                  token embedding, ~24 for d = 256).
+
 The attribute recompute (a training setting, not saved with the model; train.py sets it) selects which
 blocks' gene-sized activations are recomputed in the backward pass instead of stored: 'reads_writes'
 (all; the default), 'writes' (read activations stored) or 'none'.
@@ -78,10 +88,15 @@ class CrossBlock(nn.Module):
 
 class RINEncoder(nn.Module):
     def __init__(self, d_model: int, nhead: int, n_latents: int = 256, n_blocks: int = 3,
-                 latent_layers: int = 2, dropout: float = 0.0):
+                 latent_layers: int = 2, dropout: float = 0.0, latent_cls: bool = True, pool: str = 'mean',
+                 latent_init_std: float = 0.02):
         super().__init__()
+        if pool not in ('mean', 'attention'):
+            raise ValueError("pool must be 'mean' or 'attention'")
         self.recompute = 'reads_writes'
-        self.latents = nn.Parameter(torch.randn(n_latents, d_model) * 0.02)
+        self.latent_cls = latent_cls
+        self.pool_type = pool
+        self.latents = nn.Parameter(torch.randn(n_latents, d_model) * latent_init_std)
         self.reads = nn.ModuleList(CrossBlock(d_model, nhead, dropout=dropout) for _ in range(n_blocks + 1))
         self.computes = nn.ModuleList(
             nn.ModuleList(CrossBlock(d_model, nhead, dropout=dropout, cross=False) for _ in range(latent_layers))
@@ -90,6 +105,9 @@ class RINEncoder(nn.Module):
         self.write_gate = nn.Parameter(torch.zeros(n_blocks))
         self.norm_cell = nn.LayerNorm(d_model)
         self.norm_genes = nn.LayerNorm(d_model)
+        if pool == 'attention':
+            self.pool_query = nn.Parameter(torch.randn(1, 1, d_model))
+            self.pool = CrossBlock(d_model, nhead, dropout=dropout)
 
     def forward(self, src: Tensor, src_key_padding_mask: Tensor = None) -> Tensor:
         # pass a mask only when some cell is padded, so unpadded batches use the flash kernels; decided once
@@ -100,14 +118,20 @@ class RINEncoder(nn.Module):
 
     def encode(self, src: Tensor, padding: Tensor = None) -> Tensor:
         cls, genes = src[:, :1], src[:, 1:]
-        z = self.latents.unsqueeze(0) + cls                                        # (B, M, d)
+        z = self.latents.unsqueeze(0).expand(len(src), -1, -1)                     # (B, M, d)
+        if self.latent_cls:
+            z = z + cls
         for block, (read, write) in enumerate(zip(self.reads, self.writes)):
             z = self.run(read, self.recompute == 'reads_writes', z, genes, padding)
             for layer in self.computes[block]:
                 z = layer(z)
             genes = genes + self.write_gate[block] * (self.run(write, self.recompute != 'none', genes, z) - genes)
         z = self.run(self.reads[-1], self.recompute == 'reads_writes', z, genes, padding)
-        return torch.cat([self.norm_cell(z.mean(1, keepdim=True)), self.norm_genes(genes)], dim=1)
+        if self.pool_type == 'attention':
+            cell = self.pool(self.pool_query.expand(len(z), -1, -1), z)                 # (B, 1, d)
+        else:
+            cell = z.mean(1, keepdim=True)
+        return torch.cat([self.norm_cell(cell), self.norm_genes(genes)], dim=1)
 
     def run(self, block, recompute, *args):
         # In training, gene-sized activations of the selected blocks are recomputed in the backward pass
