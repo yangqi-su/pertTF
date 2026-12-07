@@ -24,6 +24,13 @@ keeps an exactly zero response.
 gene_mlp=True (RIN): a direct per-gene term added to the change, from each gene's encoder state and
 the knockout: gate(e) * MLP(h_g + K e). The MLP output layer starts at zero; gate is linear in e
 without bias, so WT keeps an exactly zero response.
+
+gene_mlp_stats=True (needs gene_mlp and query_stats): the gene MLP's input also gets an MLP of the gene's
+statistics in the source context (the query_stats table): gate(e) * MLP(h_g + K e + S(stats_cg)). S's output
+layer starts at zero, so a fresh model begins as the head without it.
+
+lowrank=False (ablation, needs gene_mlp): the low-rank term q_g . v is left out and the change is the gene
+MLP's alone. Its modules are still built (so the state dict keeps its keys) but unused.
 """
 import copy
 
@@ -60,8 +67,13 @@ def states_for_genes(tokens, token_gene_ids, token_padding, gene_ids):
 
 class GroupDeltaDecoder(nn.Module):
     def __init__(self, model, rank: int, context: str = 'cls', latents: int = 16, heads: int = 4,
-                 query_stats: bool = False, state_query: bool = False, gene_mlp: bool = False):
+                 query_stats: bool = False, state_query: bool = False, gene_mlp: bool = False,
+                 gene_mlp_stats: bool = False, lowrank: bool = True):
         super().__init__()
+        if gene_mlp_stats and not (gene_mlp and query_stats):
+            raise ValueError('gene_mlp_stats feeds the query_stats table into the gene MLP: needs gene_mlp and query_stats')
+        if not lowrank and not gene_mlp:
+            raise ValueError('lowrank=False leaves only the gene MLP: needs gene_mlp')
         if context not in CONTEXTS:
             raise ValueError(f'delta context must be one of {CONTEXTS}')
         pert_dim = model.d_model if model.pert_dim is None else model.pert_dim
@@ -70,6 +82,8 @@ class GroupDeltaDecoder(nn.Module):
         self.query_stats = query_stats
         self.state_query = state_query
         self.gene_mlp_enabled = gene_mlp
+        self.gene_mlp_stats = gene_mlp_stats
+        self.lowrank = lowrank
         self.shared = nn.Linear(pert_dim, d_model, bias=False)
         self.cell_projection = nn.Linear(d_model, rank)
         self.pert_projection = nn.Linear(pert_dim, rank, bias=False)
@@ -107,6 +121,10 @@ class GroupDeltaDecoder(nn.Module):
             self.gene_mlp_gate = nn.Linear(pert_dim, 1, bias=False)
             nn.init.zeros_(self.gene_mlp[-1].weight)
             nn.init.zeros_(self.gene_mlp[-1].bias)
+        if gene_mlp_stats:
+            self.stats_to_state = nn.Sequential(nn.Linear(2, d_model), nn.GELU(), nn.Linear(d_model, d_model))
+            nn.init.zeros_(self.stats_to_state[-1].weight)
+            nn.init.zeros_(self.stats_to_state[-1].bias)
 
     def forward(self, z: Tensor, e: Tensor, genes: Tensor, source: Tensor,
                 tokens: Tensor = None, token_padding: Tensor = None,
@@ -126,6 +144,7 @@ class GroupDeltaDecoder(nn.Module):
         cell_context = torch.zeros(len(z), dtype=torch.long, device=z.device)
         if self.query_stats:
             batch_contexts, cell_context = context_ids.unique(return_inverse=True)
+            stats_context = cell_context      # row of `stats` for each cell (state_query re-indexes cell_context per cell)
             stats = self.context_stats[batch_contexts][:, gene_ids[0]]                    # (U, G, 2)
             query_input = query_input + self.stats_mlp(stats)
         if self.state_query:
@@ -152,8 +171,12 @@ class GroupDeltaDecoder(nn.Module):
             cell = cell + self.pooled_projection(pooled.squeeze(1))
         shared = self.shared(e)
         adjustment = self.adjustment(torch.tanh(cell) * self.pert_projection(e))
-        shared_expression = expression(shared)
-        adjustment_expression = expression(adjustment)
+        if self.lowrank:
+            shared_expression = expression(shared)
+            adjustment_expression = expression(adjustment)
+        else:
+            shared_expression = torch.zeros_like(source, dtype=torch.float32)
+            adjustment_expression = torch.zeros_like(source, dtype=torch.float32)
         if self.context == 'latents':
             query = query[cell_context]                                                # (B, G, d)
             latent_queries = self.latent_queries.unsqueeze(0) + self.latent_ko(e).unsqueeze(1)   # (B, K, d)
@@ -168,7 +191,11 @@ class GroupDeltaDecoder(nn.Module):
             adjustment_expression = adjustment_expression + latent_expression
         if self.gene_mlp_enabled:
             states = states_for_genes(tokens, token_gene_ids, token_padding, gene_ids)
-            direct = self.gene_mlp(states + self.gene_mlp_ko(e).unsqueeze(1)).squeeze(-1) * self.gene_mlp_gate(e)
+            mlp_input = states + self.gene_mlp_ko(e).unsqueeze(1)
+            if self.gene_mlp_stats:
+                # each gene's statistics in the cell's source context: (U, G, d) rows picked per cell
+                mlp_input = mlp_input + self.stats_to_state(stats)[stats_context]
+            direct = self.gene_mlp(mlp_input).squeeze(-1) * self.gene_mlp_gate(e)
             adjustment_expression = adjustment_expression + direct.float()
         raw = source.float() + shared_expression + adjustment_expression
         return dict(delta_prediction=raw.clamp_min(0), shared_expression=shared_expression,

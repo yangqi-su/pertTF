@@ -83,6 +83,8 @@ class HFPerturbationTFModel(PerturbationTFModel, PyTorchModelHubMixin):
         delta_query_stats: bool = False,
         delta_state_query: bool = False,
         delta_gene_mlp: bool = False,
+        delta_gene_mlp_stats: bool = False,
+        delta_lowrank: bool = True,
         encoder_arch: str = "transformer",
         rin_latents: int = 256,
         rin_blocks: int = 3,
@@ -215,7 +217,7 @@ class HFPerturbationTFModel(PerturbationTFModel, PyTorchModelHubMixin):
 
         if next_decoder == 'group_delta':
             self.enable_group_delta(delta_rank, delta_context, delta_latents, delta_query_stats, delta_state_query,
-                                    delta_gene_mlp)
+                                    delta_gene_mlp, delta_gene_mlp_stats, delta_lowrank)
         elif next_decoder != 'mvc':
             raise ValueError("next_decoder must be 'mvc' or 'group_delta'")
 
@@ -249,7 +251,8 @@ class HFPerturbationTFModel(PerturbationTFModel, PyTorchModelHubMixin):
         self.training_config = OmegaConf.create(self.training_config)
 
     def enable_group_delta(self, rank: int = 64, context: str = 'cls', latents: int = 16,
-                           query_stats: bool = False, state_query: bool = False, gene_mlp: bool = False):
+                           query_stats: bool = False, state_query: bool = False, gene_mlp: bool = False,
+                           gene_mlp_stats: bool = False, lowrank: bool = True):
         """Adapt a loaded model: fresh zero-response head, copied source MVC gene decoder.
 
         Call once after strict loading of a legacy checkpoint and before creating
@@ -267,14 +270,15 @@ class HFPerturbationTFModel(PerturbationTFModel, PyTorchModelHubMixin):
             raise ValueError('group_delta supports batch-label-free NB source reconstruction with inner-product MVC')
         self.pert_exp_encoder = torch.nn.Identity()
         self.delta_decoder = GroupDeltaDecoder(self, rank, context, latents, query_stats=query_stats, state_query=state_query,
-                                               gene_mlp=gene_mlp).to(next(self.parameters()).device)
+                                               gene_mlp=gene_mlp, gene_mlp_stats=gene_mlp_stats,
+                                               lowrank=lowrank).to(next(self.parameters()).device)
         self.next_decoder = 'group_delta'
         self._hub_mixin_config.update(next_decoder='group_delta', delta_rank=rank, delta_context=context,
                                       delta_latents=latents, delta_query_stats=query_stats, delta_state_query=state_query,
-                                      delta_gene_mlp=gene_mlp)
+                                      delta_gene_mlp=gene_mlp, delta_gene_mlp_stats=gene_mlp_stats, delta_lowrank=lowrank)
         self.training_config.update(next_decoder='group_delta', delta_rank=rank, delta_context=context,
                                     delta_latents=latents, delta_query_stats=query_stats, delta_state_query=state_query,
-                                    delta_gene_mlp=gene_mlp)
+                                    delta_gene_mlp=gene_mlp, delta_gene_mlp_stats=gene_mlp_stats, delta_lowrank=lowrank)
         return self
 
     def save_pretrained(self, save_directory: str, training_config: Optional[Dict] = None, **kwargs):
