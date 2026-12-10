@@ -76,26 +76,47 @@ def create_optimizer_dict(model, device, config, num_batch_types = -1, *, steps_
     elif optimizer_name == 'muon':
         from muon import MuonWithAuxAdam, SingleDeviceMuonWithAuxAdam
 
+        # RIN latents and attention-pool query are learned input vectors, not weights that transform an input;
+        # rin_latent_optimizer='adam' gives them their own Adam group (lr = Adam-group lr x rin_latent_lr_multiplier).
+        # Default 'muon' keeps them with the 2-D weights, as before.
+        latent_optimizer = config.get('rin_latent_optimizer', 'muon')
+        if latent_optimizer not in ('muon', 'adam'):
+            raise ValueError("rin_latent_optimizer must be 'muon' or 'adam'")
+        latent_names = ('transformer_encoder.latents', 'transformer_encoder.pool_query')
         embedding_ids = _embedding_parameter_ids(model)
-        muon_params, adam_params = [], []
-        for parameter in model.parameters():
+        muon_params, adam_params, latent_params = [], [], []
+        for name, parameter in model.named_parameters():
             if not parameter.requires_grad:
                 continue
-            if parameter.ndim >= 2 and id(parameter) not in embedding_ids:
+            if latent_optimizer == 'adam' and name in latent_names:
+                latent_params.append(parameter)
+            elif parameter.ndim >= 2 and id(parameter) not in embedding_ids:
                 muon_params.append(parameter)
             else:
                 adam_params.append(parameter)
+        if latent_optimizer == 'adam' and not latent_params:
+            raise ValueError("rin_latent_optimizer='adam' but the model has no RIN latents")
         aux_lr_ratio = config.get('muon_aux_lr_ratio', 0.01)
         weight_decay = config.get('weight_decay', 0.01)
+        # separate decoupled weight decay for the Muon (2-D weight) and Adam groups; both default to weight_decay
+        muon_weight_decay = config.get('muon_weight_decay', weight_decay)
+        adam_weight_decay = config.get('adam_weight_decay', weight_decay)
         param_groups = [
             {'params': muon_params, 'use_muon': True, 'lr': config.lr,
-             'momentum': 0.95, 'weight_decay': weight_decay},
+             'momentum': 0.95, 'weight_decay': muon_weight_decay},
             {'params': adam_params, 'use_muon': False, 'lr': config.lr * aux_lr_ratio,
-             'betas': (0.9, 0.95), 'weight_decay': weight_decay},
+             'betas': (0.9, 0.95), 'weight_decay': adam_weight_decay},
         ]
+        if latent_params:
+            latent_lr_multiplier = config.get('rin_latent_lr_multiplier', 1.0)
+            param_groups.append({'params': latent_params, 'use_muon': False,
+                                 'lr': config.lr * aux_lr_ratio * latent_lr_multiplier,
+                                 'betas': (0.9, 0.95), 'weight_decay': adam_weight_decay})
+            optimizer_config.update(rin_latent_optimizer='adam', rin_latent_lr_multiplier=latent_lr_multiplier)
         muon_class = MuonWithAuxAdam if torch.distributed.is_initialized() else SingleDeviceMuonWithAuxAdam
         optimizer = muon_class(param_groups)
-        optimizer_config.update(muon_aux_lr_ratio=aux_lr_ratio, weight_decay=weight_decay)
+        optimizer_config.update(muon_aux_lr_ratio=aux_lr_ratio, weight_decay=weight_decay,
+                                muon_weight_decay=muon_weight_decay, adam_weight_decay=adam_weight_decay)
     else:
         raise ValueError(f'Unknown optimizer: {optimizer_name}')
 
