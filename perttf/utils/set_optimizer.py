@@ -83,13 +83,22 @@ def create_optimizer_dict(model, device, config, num_batch_types = -1, *, steps_
         if latent_optimizer not in ('muon', 'adam'):
             raise ValueError("rin_latent_optimizer must be 'muon' or 'adam'")
         latent_names = ('transformer_encoder.latents', 'transformer_encoder.pool_query')
+        # thin_weights_optimizer='adam': 2-D weights with a side of 1 -- the (1, D) output rows of the decoders and the
+        # (D, 1) value-encoder input column -- leave Muon (a rank-1 'orthogonalized' step is just a normalized
+        # gradient) for their own Adam group with thin_weights_weight_decay. Default 'muon' as before.
+        thin_optimizer = config.get('thin_weights_optimizer', 'muon')
+        if thin_optimizer not in ('muon', 'adam'):
+            raise ValueError("thin_weights_optimizer must be 'muon' or 'adam'")
         embedding_ids = _embedding_parameter_ids(model)
-        muon_params, adam_params, latent_params = [], [], []
+        muon_params, adam_params, latent_params, thin_params = [], [], [], []
         for name, parameter in model.named_parameters():
             if not parameter.requires_grad:
                 continue
             if latent_optimizer == 'adam' and name in latent_names:
                 latent_params.append(parameter)
+            elif (thin_optimizer == 'adam' and parameter.ndim == 2 and min(parameter.shape) == 1
+                  and id(parameter) not in embedding_ids):
+                thin_params.append(parameter)
             elif parameter.ndim >= 2 and id(parameter) not in embedding_ids:
                 muon_params.append(parameter)
             else:
@@ -113,6 +122,11 @@ def create_optimizer_dict(model, device, config, num_batch_types = -1, *, steps_
                                  'lr': config.lr * aux_lr_ratio * latent_lr_multiplier,
                                  'betas': (0.9, 0.95), 'weight_decay': adam_weight_decay})
             optimizer_config.update(rin_latent_optimizer='adam', rin_latent_lr_multiplier=latent_lr_multiplier)
+        if thin_params:
+            thin_weight_decay = config.get('thin_weights_weight_decay', adam_weight_decay)
+            param_groups.append({'params': thin_params, 'use_muon': False, 'lr': config.lr * aux_lr_ratio,
+                                 'betas': (0.9, 0.95), 'weight_decay': thin_weight_decay})
+            optimizer_config.update(thin_weights_optimizer='adam', thin_weights_weight_decay=thin_weight_decay)
         muon_class = MuonWithAuxAdam if torch.distributed.is_initialized() else SingleDeviceMuonWithAuxAdam
         optimizer = muon_class(param_groups)
         optimizer_config.update(muon_aux_lr_ratio=aux_lr_ratio, weight_decay=weight_decay,

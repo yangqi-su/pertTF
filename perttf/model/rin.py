@@ -89,10 +89,13 @@ class CrossBlock(nn.Module):
 class RINEncoder(nn.Module):
     def __init__(self, d_model: int, nhead: int, n_latents: int = 256, n_blocks: int = 3,
                  latent_layers: int = 2, dropout: float = 0.0, latent_cls: bool = True, pool: str = 'mean',
-                 latent_init_std: float = 0.02):
+                 latent_init_std: float = 0.02, pool_query_init_std: float = 1.0, write_gate: str = 'learned',
+                 write_gate_init: float = 0.0):
         super().__init__()
         if pool not in ('mean', 'attention'):
             raise ValueError("pool must be 'mean' or 'attention'")
+        if write_gate not in ('learned', 'none'):
+            raise ValueError("write_gate must be 'learned' or 'none'")
         self.recompute = 'reads_writes'
         self.latent_cls = latent_cls
         self.pool_type = pool
@@ -102,11 +105,13 @@ class RINEncoder(nn.Module):
             nn.ModuleList(CrossBlock(d_model, nhead, dropout=dropout, cross=False) for _ in range(latent_layers))
             for _ in range(n_blocks))
         self.writes = nn.ModuleList(CrossBlock(d_model, nhead, mlp_ratio=1, dropout=dropout) for _ in range(n_blocks))
-        self.write_gate = nn.Parameter(torch.zeros(n_blocks))
+        # 'learned': genes + gate * (write - genes), one scalar per block, starting at write_gate_init (0: the
+        # write-back starts closed); 'none': the write block's own residual, as in the original RIN
+        self.write_gate = nn.Parameter(torch.full((n_blocks,), float(write_gate_init))) if write_gate == 'learned' else None
         self.norm_cell = nn.LayerNorm(d_model)
         self.norm_genes = nn.LayerNorm(d_model)
         if pool == 'attention':
-            self.pool_query = nn.Parameter(torch.randn(1, 1, d_model))
+            self.pool_query = nn.Parameter(torch.randn(1, 1, d_model) * pool_query_init_std)
             self.pool = CrossBlock(d_model, nhead, dropout=dropout)
 
     def forward(self, src: Tensor, src_key_padding_mask: Tensor = None) -> Tensor:
@@ -125,7 +130,8 @@ class RINEncoder(nn.Module):
             z = self.run(read, self.recompute == 'reads_writes', z, genes, padding)
             for layer in self.computes[block]:
                 z = layer(z)
-            genes = genes + self.write_gate[block] * (self.run(write, self.recompute != 'none', genes, z) - genes)
+            written = self.run(write, self.recompute != 'none', genes, z)
+            genes = written if self.write_gate is None else genes + self.write_gate[block] * (written - genes)
         z = self.run(self.reads[-1], self.recompute == 'reads_writes', z, genes, padding)
         if self.pool_type == 'attention':
             cell = self.pool(self.pool_query.expand(len(z), -1, -1), z)                 # (B, 1, d)

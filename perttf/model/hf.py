@@ -92,6 +92,9 @@ class HFPerturbationTFModel(PerturbationTFModel, PyTorchModelHubMixin):
         rin_latent_cls: bool = True,
         rin_pool: str = 'mean',
         rin_latent_init_std: float = 0.02,
+        rin_pool_query_init_std: float = 1.0,
+        rin_write_gate: str = 'learned',
+        rin_write_gate_init: float = 0.0,
         **kwargs
     ):
         # 1. Handle Training Config & Extras
@@ -215,7 +218,8 @@ class HFPerturbationTFModel(PerturbationTFModel, PyTorchModelHubMixin):
             from .rin import RINEncoder
             self.transformer_encoder = RINEncoder(self.d_model, self._hub_mixin_config['nhead'], rin_latents,
                                                   rin_blocks, rin_latent_layers, dropout, rin_latent_cls, rin_pool,
-                                                  rin_latent_init_std)
+                                                  rin_latent_init_std, rin_pool_query_init_std, rin_write_gate,
+                                                  rin_write_gate_init)
         elif encoder_arch != 'transformer':
             raise ValueError("encoder_arch must be 'transformer' or 'rin'")
 
