@@ -82,6 +82,10 @@ def create_optimizer_dict(model, device, config, num_batch_types = -1, *, steps_
         latent_optimizer = config.get('rin_latent_optimizer', 'muon')
         if latent_optimizer not in ('muon', 'adam'):
             raise ValueError("rin_latent_optimizer must be 'muon' or 'adam'")
+        # rin_latent_weight_decay: the latents' own decay (they are embedding-like); with 'muon' they then get their own
+        # Muon group. Unset: Muon latents share the Muon group, Adam latents take adam_weight_decay.
+        latent_weight_decay = config.get('rin_latent_weight_decay', None)
+        separate_latents = latent_optimizer == 'adam' or latent_weight_decay is not None
         latent_names = ('transformer_encoder.latents', 'transformer_encoder.pool_query')
         # thin_weights_optimizer='adam': 2-D weights with a side of 1 -- the (1, D) output rows of the decoders and the
         # (D, 1) value-encoder input column -- leave Muon (a rank-1 'orthogonalized' step is just a normalized
@@ -94,7 +98,7 @@ def create_optimizer_dict(model, device, config, num_batch_types = -1, *, steps_
         for name, parameter in model.named_parameters():
             if not parameter.requires_grad:
                 continue
-            if latent_optimizer == 'adam' and name in latent_names:
+            if separate_latents and name in latent_names:
                 latent_params.append(parameter)
             elif (thin_optimizer == 'adam' and parameter.ndim == 2 and min(parameter.shape) == 1
                   and id(parameter) not in embedding_ids):
@@ -103,8 +107,8 @@ def create_optimizer_dict(model, device, config, num_batch_types = -1, *, steps_
                 muon_params.append(parameter)
             else:
                 adam_params.append(parameter)
-        if latent_optimizer == 'adam' and not latent_params:
-            raise ValueError("rin_latent_optimizer='adam' but the model has no RIN latents")
+        if separate_latents and not latent_params:
+            raise ValueError("rin_latent_optimizer='adam' / rin_latent_weight_decay set, but the model has no RIN latents")
         aux_lr_ratio = config.get('muon_aux_lr_ratio', 0.01)
         weight_decay = config.get('weight_decay', 0.01)
         # separate decoupled weight decay for the Muon (2-D weight) and Adam groups; both default to weight_decay
@@ -116,12 +120,18 @@ def create_optimizer_dict(model, device, config, num_batch_types = -1, *, steps_
             {'params': adam_params, 'use_muon': False, 'lr': config.lr * aux_lr_ratio,
              'betas': (0.9, 0.95), 'weight_decay': adam_weight_decay},
         ]
-        if latent_params:
+        if latent_params and latent_optimizer == 'adam':
             latent_lr_multiplier = config.get('rin_latent_lr_multiplier', 1.0)
+            decay = adam_weight_decay if latent_weight_decay is None else latent_weight_decay
             param_groups.append({'params': latent_params, 'use_muon': False,
                                  'lr': config.lr * aux_lr_ratio * latent_lr_multiplier,
-                                 'betas': (0.9, 0.95), 'weight_decay': adam_weight_decay})
-            optimizer_config.update(rin_latent_optimizer='adam', rin_latent_lr_multiplier=latent_lr_multiplier)
+                                 'betas': (0.9, 0.95), 'weight_decay': decay})
+            optimizer_config.update(rin_latent_optimizer='adam', rin_latent_lr_multiplier=latent_lr_multiplier,
+                                    rin_latent_weight_decay=decay)
+        elif latent_params:
+            param_groups.append({'params': latent_params, 'use_muon': True, 'lr': config.lr,
+                                 'momentum': 0.95, 'weight_decay': latent_weight_decay})
+            optimizer_config.update(rin_latent_weight_decay=latent_weight_decay)
         if thin_params:
             thin_weight_decay = config.get('thin_weights_weight_decay', adam_weight_decay)
             param_groups.append({'params': thin_params, 'use_muon': False, 'lr': config.lr * aux_lr_ratio,
